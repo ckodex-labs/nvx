@@ -74,12 +74,12 @@ use std::time::{Duration, Instant};
 
 use crate::protocol::{
     APP_CANCEL, APP_ERROR, APP_EXEC, APP_EXIT, APP_FEATURES, APP_MAPS, APP_PING, APP_READY,
-    APP_STDERR, APP_STDOUT, APP_STOP, APP_STOPPED, BUSY, CAPABILITY_LEN, CWD_FAILED, ExitCategory,
-    GuestFeatures, INVALID_REQUEST, LAUNCH_FAILED, MAPPING_FAILED, MAPPINGS_INCOMPLETE, MAPS_TOKEN,
-    MAX_HOST_MAPPINGS, MAX_OUTPUT_BYTES, MapsPayload, OUTER_DATA, OUTER_ERROR, OUTER_HEADER_LEN,
-    OUTER_HOST_ATTACH, OUTER_READY, OuterHeader, UNSUPPORTED_OPERATION, WORKLOAD_ACCOUNT_TOKEN,
-    decode_app, decode_exec_payload, decode_maps_payload, decode_outer_header, encode_app,
-    encode_outer,
+    APP_RESIZE, APP_STDERR, APP_STDIN, APP_STDIN_EOF, APP_STDOUT, APP_STOP, APP_STOPPED, BUSY,
+    CAPABILITY_LEN, CWD_FAILED, ExitCategory, GuestFeatures, INVALID_REQUEST, LAUNCH_FAILED,
+    MAPPING_FAILED, MAPPINGS_INCOMPLETE, MAPS_TOKEN, MAX_HOST_MAPPINGS, MAX_OUTPUT_BYTES,
+    MapsPayload, OUTER_DATA, OUTER_ERROR, OUTER_HEADER_LEN, OUTER_HOST_ATTACH, OUTER_READY,
+    OuterHeader, UNSUPPORTED_OPERATION, WORKLOAD_ACCOUNT_TOKEN, decode_app, decode_exec_payload,
+    decode_maps_payload, decode_outer_header, decode_resize_payload, encode_app, encode_outer,
 };
 
 /// Largest workload-output frame emitted by the fake guest.
@@ -353,7 +353,8 @@ fn program_name() -> String {
 
 /// Parses the OpenVMM command line plus fake controls, rejecting unsupported combinations.
 fn parse(program: &str, arguments: &[String]) -> Result<Options, String> {
-    const VALUED: [&str; 28] = [
+    const VALUED: [&str; 29] = [
+        "--cpu-profile",
         "--mount-aggregate",
         "--mount-child",
         "--mount-deny",
@@ -924,6 +925,12 @@ enum Interrupt {
     None,
     /// The workload's matching cancellation request arrived.
     Cancel,
+    /// Stdin chunk delivered for the active workload.
+    Stdin(Vec<u8>),
+    /// Stdin EOF delivered for the active workload.
+    StdinEof,
+    /// PTY resize delivered for the active workload.
+    Resize(u16, u16),
     /// The host disconnected and abandoned the workload.
     Disconnected,
 }
@@ -1070,7 +1077,7 @@ impl<S: Read + Write + Pending> Session<'_, S> {
                     }
                 },
                 // The targeted workload already finished.
-                APP_CANCEL => {}
+                APP_CANCEL | APP_STDIN | APP_STDIN_EOF | APP_RESIZE => {}
                 APP_STOP if options.ignore_stop => {}
                 APP_STOP => {
                     let _ = self.send(APP_STOPPED, request_id, 0, &[]);
@@ -1089,7 +1096,18 @@ impl<S: Read + Write + Pending> Session<'_, S> {
                 Some((APP_CANCEL, id, _)) if id == request_id && !self.ignore_cancel => {
                     return Ok(Interrupt::Cancel);
                 }
-                Some((APP_CANCEL, _, _)) => {}
+                Some((APP_STDIN, id, payload)) if id == request_id => {
+                    return Ok(Interrupt::Stdin(payload));
+                }
+                Some((APP_STDIN_EOF, id, _)) if id == request_id => {
+                    return Ok(Interrupt::StdinEof);
+                }
+                Some((APP_RESIZE, id, payload)) if id == request_id => {
+                    if let Ok((cols, rows)) = decode_resize_payload(&payload) {
+                        return Ok(Interrupt::Resize(cols, rows));
+                    }
+                }
+                Some((APP_CANCEL | APP_STDIN | APP_STDIN_EOF | APP_RESIZE, _, _)) => {}
                 Some((_, id, _)) => self.send(APP_ERROR, id, 16, BUSY.as_bytes())?,
             }
         }
@@ -1156,6 +1174,9 @@ impl<S: Read + Write + Pending> Session<'_, S> {
             }
             [] => return self.send_some(APP_ERROR, request_id, 22, INVALID_REQUEST.as_bytes()),
         };
+        let mut pty_size: (u16, u16) = (80, 24);
+        let is_tty = exec.tty;
+        let streaming = exec.streaming || is_tty;
         let started = Instant::now();
         let limit = (timeout_ms > 0).then(|| started + Duration::from_millis(timeout_ms.into()));
         let mut output = 0usize;
@@ -1170,6 +1191,35 @@ impl<S: Read + Write + Pending> Session<'_, S> {
                 .map_or((command, ""), |(name, argument)| (name, argument.trim()));
             status = 0;
             match name {
+                "cat" => loop {
+                    match self.interrupt(request_id)? {
+                        Interrupt::None => thread::sleep(Duration::from_millis(5)),
+                        Interrupt::Stdin(bytes) => {
+                            if !streaming {
+                                if !self.forward(APP_STDOUT, request_id, &mut output, &bytes)? {
+                                    return self.exit(request_id, 125, ExitCategory::OutputLimit);
+                                }
+                            } else {
+                                self.send(APP_STDOUT, request_id, 0, &bytes)?;
+                            }
+                        }
+                        Interrupt::StdinEof => break,
+                        Interrupt::Resize(cols, rows) => pty_size = (cols, rows),
+                        Interrupt::Cancel => {
+                            return self.exit(request_id, 137, ExitCategory::Cancelled);
+                        }
+                        Interrupt::Disconnected => return Ok(None),
+                    }
+                },
+                "tty" => {
+                    let line = format!(
+                        "tty={} size={}x{}\n",
+                        u8::from(is_tty),
+                        pty_size.0,
+                        pty_size.1
+                    );
+                    self.send(APP_STDOUT, request_id, 0, line.as_bytes())?;
+                }
                 "echo" | "echoerr" => {
                     let line = format!("{argument}\n");
                     let kind = if name == "echo" {
@@ -1177,8 +1227,10 @@ impl<S: Read + Write + Pending> Session<'_, S> {
                     } else {
                         APP_STDERR
                     };
-                    if !self.forward(kind, request_id, &mut output, line.as_bytes())? {
+                    if !streaming && !self.forward(kind, request_id, &mut output, line.as_bytes())? {
                         return self.exit(request_id, 125, ExitCategory::OutputLimit);
+                    } else if streaming {
+                        self.send(kind, request_id, 0, line.as_bytes())?;
                     }
                 }
                 "sleep" => {
@@ -1191,6 +1243,8 @@ impl<S: Read + Write + Pending> Session<'_, S> {
                                 end.saturating_duration_since(Instant::now())
                                     .min(Duration::from_millis(5)),
                             ),
+                            Interrupt::Resize(cols, rows) => pty_size = (cols, rows),
+                            Interrupt::Stdin(_) | Interrupt::StdinEof => {}
                             Interrupt::Cancel => {
                                 return self.exit(request_id, 137, ExitCategory::Cancelled);
                             }

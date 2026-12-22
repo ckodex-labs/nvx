@@ -668,12 +668,19 @@ impl Instance {
                 return Err(self.abort_start(&runtime, session_kind(&error), &reason));
             }
         };
-        let missing = features.missing(GuestFeatures::REQUIRED);
+        let required = if spec.sandbox.is_some() {
+            GuestFeatures::LAYERED_SANDBOX | GuestFeatures::CANCEL
+        } else {
+            GuestFeatures::REQUIRED
+        };
+        let missing = features.missing(required);
         if !missing.is_empty() {
             return Err(self.reject_guest(&runtime, &missing));
         }
-        // Workloads run only once the guest has mounted every mapped host path.
-        if let Some(plan) = &spec.filesystem
+        // In direct mode, workloads run only once the guest has mounted every mapped host path.
+        // In layered sandbox mode, nvx-init-agent mounted every live share before control ready.
+        if spec.sandbox.is_none()
+            && let Some(plan) = &spec.filesystem
             && let Err(error) = session.map_host_paths(&plan.guest_table(), deadline)
         {
             let reason = format!("the host paths were not mapped: {error}");
@@ -706,6 +713,22 @@ impl Instance {
             )
             .with_source(other),
         }
+    }
+
+    /// Connects a persistent [`session::MultiplexedSession`] to the running instance.
+    pub fn connect_multiplexed(
+        &self,
+        runtime: &RuntimeRecord,
+        capability: &[u8; CAPABILITY_LEN],
+        control_timeout: Duration,
+    ) -> Result<session::MultiplexedSession> {
+        check_timeout("control timeout", control_timeout, true)?;
+        let deadline = Instant::now() + control_timeout;
+        let control =
+            session::connect(&runtime.endpoint, runtime.pid, runtime.start_time, deadline)
+                .and_then(|transport| ControlSession::attach(transport, capability, deadline))
+                .map_err(|error| self.session_error(error, control_timeout))?;
+        Ok(session::MultiplexedSession::new(control, control_timeout))
     }
 
     /// Starts `workload` in the running instance whose OpenVMM process `runtime` records, with

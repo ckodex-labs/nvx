@@ -38,6 +38,40 @@ pub const EXEC_CWD_PRESENT: u16 = 1 << 0;
 pub const EXEC_ENVIRONMENT_PRESENT: u16 = 1 << 1;
 /// Flag of an extended payload whose environment entries layer over the default environment.
 pub const EXEC_INHERIT_DEFAULT_ENV: u16 = 1 << 2;
+/// Flag of an extended payload that requests a Linux kernel PTY for stdin/stdout/stderr.
+pub const EXEC_TTY: u16 = 1 << 3;
+/// Flag of an extended payload that enables streaming without the 1 MiB output termination cap.
+pub const EXEC_STREAMING: u16 = 1 << 4;
+
+/// Additional execution options for interactive/streaming workloads.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ExecOptions {
+    /// Allocate a Linux kernel PTY (`/dev/ptmx` + `/dev/pts/N`) for the workload.
+    pub tty: bool,
+    /// Disable the 1 MiB combined output cutoff for long-running/interactive workloads.
+    pub streaming: bool,
+}
+
+/// Encodes a resize payload (`cols`, `rows`) as 4 little-endian bytes.
+pub fn encode_resize_payload(cols: u16, rows: u16) -> [u8; 4] {
+    let mut out = [0u8; 4];
+    out[..2].copy_from_slice(&cols.to_le_bytes());
+    out[2..4].copy_from_slice(&rows.to_le_bytes());
+    out
+}
+
+/// Decodes and validates a resize payload (`cols`, `rows`), rejecting zero dimensions.
+pub fn decode_resize_payload(payload: &[u8]) -> Result<(u16, u16), ProtocolError> {
+    if payload.len() != 4 {
+        return Err(violation("resize payload must be 4 bytes"));
+    }
+    let cols = u16::from_le_bytes([payload[0], payload[1]]);
+    let rows = u16::from_le_bytes([payload[2], payload[3]]);
+    if cols == 0 || rows == 0 {
+        return Err(violation("resize dimensions must be nonzero"));
+    }
+    Ok((cols, rows))
+}
 
 /// The environment that the guest agent gives a workload.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,6 +108,14 @@ pub struct Workload<'a> {
 /// [`MAX_TIMEOUT_MS`], and zero disables it. A workload without a working directory or an
 /// explicit environment keeps the legacy payload.
 pub fn encode_exec_payload(workload: &Workload<'_>) -> Result<Vec<u8>, ProtocolError> {
+    encode_exec_payload_with_options(workload, ExecOptions::default())
+}
+
+/// Encodes the payload of an `EXEC` request with optional PTY and streaming flags.
+pub fn encode_exec_payload_with_options(
+    workload: &Workload<'_>,
+    options: ExecOptions,
+) -> Result<Vec<u8>, ProtocolError> {
     let argv = &workload.argv;
     if argv.is_empty() || argv.len() > MAX_ARGUMENTS {
         return Err(violation(format!(
@@ -106,6 +148,12 @@ pub fn encode_exec_payload(workload: &Workload<'_>) -> Result<Vec<u8>, ProtocolE
     }
     if cwd.is_some() {
         flags |= EXEC_CWD_PRESENT;
+    }
+    if options.tty {
+        flags |= EXEC_TTY;
+    }
+    if options.streaming {
+        flags |= EXEC_STREAMING;
     }
     let count = u16::try_from(argv.len()).unwrap_or(u16::MAX);
     let mut payload = Vec::new();
@@ -177,6 +225,10 @@ pub struct ExecPayload {
     /// Whether the program starts from the default environment: true without explicit entries,
     /// and true when the entries layer over the default environment rather than replace it.
     pub inherit_default_env: bool,
+    /// Whether the workload requested a Linux kernel PTY.
+    pub tty: bool,
+    /// Whether the workload requested unbounded streaming (no 1 MiB output cutoff).
+    pub streaming: bool,
 }
 
 /// An `EXEC` payload as the guest agent reads it, without imposing UTF-8 on guest byte strings.
@@ -196,6 +248,10 @@ pub struct GuestExecPayload {
     pub environment: Option<Vec<Vec<u8>>>,
     /// Whether explicit entries layer over the default environment.
     pub inherit_default_env: bool,
+    /// Whether the workload requested a Linux kernel PTY.
+    pub tty: bool,
+    /// Whether the workload requested unbounded streaming (no 1 MiB output cutoff).
+    pub streaming: bool,
 }
 
 /// The fixed fields of an `EXEC` payload, which both decoders read and check alike.
@@ -240,7 +296,11 @@ fn decode_exec_header(payload: &[u8], max_cwd: usize) -> Result<ExecHeader, Prot
             let flags = u16_at(payload, 8).ok_or_else(truncated)?;
             let environment_count = usize::from(u16_at(payload, 10).ok_or_else(truncated)?);
             let cwd_len = u32_at(payload, 12).ok_or_else(truncated)? as usize;
-            let known = EXEC_CWD_PRESENT | EXEC_ENVIRONMENT_PRESENT | EXEC_INHERIT_DEFAULT_ENV;
+            let known = EXEC_CWD_PRESENT
+                | EXEC_ENVIRONMENT_PRESENT
+                | EXEC_INHERIT_DEFAULT_ENV
+                | EXEC_TTY
+                | EXEC_STREAMING;
             let cwd_valid = if flags & EXEC_CWD_PRESENT == 0 {
                 cwd_len == 0
             } else {
@@ -336,6 +396,8 @@ pub fn decode_exec_payload(payload: &[u8]) -> Result<ExecPayload, ProtocolError>
         environment: (flags & EXEC_ENVIRONMENT_PRESENT != 0).then_some(environment),
         inherit_default_env: flags & EXEC_ENVIRONMENT_PRESENT == 0
             || flags & EXEC_INHERIT_DEFAULT_ENV != 0,
+        tty: flags & EXEC_TTY != 0,
+        streaming: flags & EXEC_STREAMING != 0,
     })
 }
 
@@ -401,6 +463,8 @@ pub fn decode_guest_exec_payload(payload: &[u8]) -> Result<GuestExecPayload, Pro
         cwd,
         environment: (flags & EXEC_ENVIRONMENT_PRESENT != 0).then_some(environment),
         inherit_default_env: flags & EXEC_INHERIT_DEFAULT_ENV != 0,
+        tty: flags & EXEC_TTY != 0,
+        streaming: flags & EXEC_STREAMING != 0,
     })
 }
 

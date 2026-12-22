@@ -36,6 +36,27 @@ pub(crate) fn readable_or_hung_up(
     Ok(ready)
 }
 
+/// Polls an arbitrary slice of owned descriptors for readable data, hangup, or error.
+pub(crate) fn poll_fds(
+    descriptors: &[&FileDescriptor],
+    timeout_milliseconds: u16,
+) -> Result<Vec<bool>, Errno> {
+    let mut polls: Vec<PollFd<'_>> = descriptors
+        .iter()
+        .map(|descriptor| {
+            PollFd::new(
+                descriptor.borrowed(),
+                PollFlags::POLLIN | PollFlags::POLLHUP | PollFlags::POLLERR,
+            )
+        })
+        .collect();
+    nix::poll::poll(&mut polls, timeout_milliseconds)?;
+    Ok(polls
+        .into_iter()
+        .map(|fd| fd.revents().is_some_and(|events| !events.is_empty()))
+        .collect())
+}
+
 /// A descriptor owner that [`poll`] waits on for input.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Pollable<'a> {

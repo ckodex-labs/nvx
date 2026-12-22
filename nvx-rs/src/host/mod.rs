@@ -35,6 +35,7 @@ pub mod filesystem;
 pub mod instance;
 pub mod launch;
 pub mod network;
+pub mod pki_guard;
 pub mod platform;
 pub mod process;
 pub(crate) mod python;

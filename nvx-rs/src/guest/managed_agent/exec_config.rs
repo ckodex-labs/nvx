@@ -132,6 +132,8 @@ mod tests {
             cwd: Some(b"/tmp".to_vec()),
             environment: Some(vec![b"EMPTY=".to_vec(), b"VALUE=space = value".to_vec()]),
             inherit_default_env: false,
+            tty: false,
+            streaming: false,
         }
     }
 

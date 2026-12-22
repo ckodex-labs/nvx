@@ -204,6 +204,26 @@ impl SpawnPlan {
     }
 }
 
+/// Standard-input (or PTY) descriptor wiring for a spawned child process.
+pub(crate) enum SpawnStdin<'a> {
+    /// Redirect stdin from `/dev/null` (legacy default).
+    Null,
+    /// Redirect stdin from a parent-to-child pipe.
+    Pipe {
+        /// Child's read end of the stdin pipe.
+        reader: &'a FileDescriptor,
+        /// Parent's write end of the stdin pipe (closed in the child).
+        writer: &'a FileDescriptor,
+    },
+    /// Attach stdin, stdout, and stderr to a controlling Linux PTY slave.
+    Pty {
+        /// Parent's PTY master descriptor (closed in the child).
+        master: &'a FileDescriptor,
+        /// Child's controlling PTY slave descriptor.
+        slave: &'a FileDescriptor,
+    },
+}
+
 /// Descriptor actions prepared for one child.
 pub(crate) struct SpawnDescriptors<'a> {
     /// Sealed execution configuration.
@@ -222,6 +242,8 @@ pub(crate) struct SpawnDescriptors<'a> {
     launch_writer: Option<&'a FileDescriptor>,
     /// Whether the configuration descriptor must survive `exec`.
     inherit_config: bool,
+    /// Standard input or controlling PTY wiring.
+    stdin: SpawnStdin<'a>,
 }
 
 impl<'a> SpawnDescriptors<'a> {
@@ -241,7 +263,14 @@ impl<'a> SpawnDescriptors<'a> {
             launch_reader: launch.map(|pair| pair.0),
             launch_writer: launch.map(|pair| pair.1),
             inherit_config: true,
+            stdin: SpawnStdin::Null,
         }
+    }
+
+    /// Overrides the child's stdin/PTY wiring.
+    pub(crate) fn with_stdin(mut self, stdin: SpawnStdin<'a>) -> Self {
+        self.stdin = stdin;
+        self
     }
 
     /// Creates an unprivileged-child descriptor action set.
@@ -261,6 +290,7 @@ impl<'a> SpawnDescriptors<'a> {
             launch_reader: launch.map(|pair| pair.0),
             launch_writer: launch.map(|pair| pair.1),
             inherit_config: false,
+            stdin: SpawnStdin::Null,
         }
     }
 }
@@ -344,7 +374,10 @@ unsafe fn child_exec(
     environment: Option<&[*const nix::libc::c_char]>,
     descriptors: &SpawnDescriptors<'_>,
 ) -> ! {
-    let _ = nix::unistd::setpgid(Pid::from_raw(0), Pid::from_raw(0));
+    let is_pty = matches!(descriptors.stdin, SpawnStdin::Pty { .. });
+    if !is_pty {
+        let _ = nix::unistd::setpgid(Pid::from_raw(0), Pid::from_raw(0));
+    }
     if descriptors.inherit_config
         && nix::fcntl::fcntl(
             descriptors.config.borrowed(),
@@ -355,26 +388,64 @@ unsafe fn child_exec(
         // SAFETY: the caller establishes that this is the post-fork child.
         unsafe { exit_child() }
     }
-    // SAFETY: the caller establishes that this is the post-fork child, whose copies of these
-    // descriptors no Rust owner closes.
-    unsafe {
-        close_copy(descriptors.stdout_reader);
-        close_copy(descriptors.stderr_reader);
-        if !descriptors.inherit_config {
-            close_copy(descriptors.config);
+    match descriptors.stdin {
+        SpawnStdin::Pty { master, slave } => {
+            // SAFETY: this is the post-fork child; `setsid()` MUST run before `setpgid`
+            // so the child becomes a session leader capable of acquiring `TIOCSCTTY`.
+            unsafe {
+                let _ = nix::libc::setsid();
+                let _ = nix::libc::ioctl(slave.raw(), nix::libc::TIOCSCTTY as _, 0);
+                close_copy(master);
+                if !descriptors.inherit_config {
+                    close_copy(descriptors.config);
+                }
+                let _ = nix::unistd::dup2_stdin(slave.borrowed());
+                let _ = nix::unistd::dup2_stdout(slave.borrowed());
+                let _ = nix::unistd::dup2_stderr(slave.borrowed());
+                close_copy(slave);
+            }
         }
-    }
-    if let Ok(null) = nix::fcntl::open(plan.null_device.as_c_str(), OFlag::O_RDONLY, Mode::empty())
-    {
-        let _ = nix::unistd::dup2_stdin(&null);
-        let _ = nix::unistd::close(null);
-    }
-    let _ = nix::unistd::dup2_stdout(descriptors.stdout_writer.borrowed());
-    let _ = nix::unistd::dup2_stderr(descriptors.stderr_writer.borrowed());
-    // SAFETY: as above.
-    unsafe {
-        close_copy(descriptors.stdout_writer);
-        close_copy(descriptors.stderr_writer);
+        SpawnStdin::Pipe { reader, writer } => {
+            // SAFETY: post-fork child; borrowed copies are never dropped in Rust.
+            unsafe {
+                close_copy(writer);
+                close_copy(descriptors.stdout_reader);
+                close_copy(descriptors.stderr_reader);
+                if !descriptors.inherit_config {
+                    close_copy(descriptors.config);
+                }
+                let _ = nix::unistd::dup2_stdin(reader.borrowed());
+                close_copy(reader);
+                let _ = nix::unistd::dup2_stdout(descriptors.stdout_writer.borrowed());
+                let _ = nix::unistd::dup2_stderr(descriptors.stderr_writer.borrowed());
+                close_copy(descriptors.stdout_writer);
+                close_copy(descriptors.stderr_writer);
+            }
+        }
+        SpawnStdin::Null => {
+            // SAFETY: the caller establishes that this is the post-fork child, whose copies
+            // of these descriptors no Rust owner closes.
+            unsafe {
+                close_copy(descriptors.stdout_reader);
+                close_copy(descriptors.stderr_reader);
+                if !descriptors.inherit_config {
+                    close_copy(descriptors.config);
+                }
+            }
+            if let Ok(null) =
+                nix::fcntl::open(plan.null_device.as_c_str(), OFlag::O_RDONLY, Mode::empty())
+            {
+                let _ = nix::unistd::dup2_stdin(&null);
+                let _ = nix::unistd::close(null);
+            }
+            let _ = nix::unistd::dup2_stdout(descriptors.stdout_writer.borrowed());
+            let _ = nix::unistd::dup2_stderr(descriptors.stderr_writer.borrowed());
+            // SAFETY: as above.
+            unsafe {
+                close_copy(descriptors.stdout_writer);
+                close_copy(descriptors.stderr_writer);
+            }
+        }
     }
 
     match &mut plan.setup {

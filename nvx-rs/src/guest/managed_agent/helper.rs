@@ -148,6 +148,8 @@ mod tests {
             cwd: None,
             environment,
             inherit_default_env: inherit,
+            tty: false,
+            streaming: false,
         }
     }
 

@@ -28,6 +28,15 @@ pub const APP_FEATURES: u8 = 5;
 /// Request that the guest agent mount entries of the host mapping table; the payload is a `MAPS`
 /// payload.
 pub const APP_MAPS: u8 = 6;
+/// Request that carries a chunk of standard input (or PTY input) for the workload with the
+/// frame's request ID.
+pub const APP_STDIN: u8 = 7;
+/// Request that closes standard input for the workload with the frame's request ID (empty
+/// payload; ignored for PTY workloads whose master stays open).
+pub const APP_STDIN_EOF: u8 = 8;
+/// Request that resizes the PTY window (`cols: u16, rows: u16`, little-endian) of the workload
+/// with the frame's request ID.
+pub const APP_RESIZE: u8 = 9;
 /// Response that acknowledges a request.
 pub const APP_READY: u8 = 0x81;
 /// Response that carries a chunk of a workload's standard output.

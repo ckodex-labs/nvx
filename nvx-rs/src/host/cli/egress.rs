@@ -75,8 +75,9 @@ pub(super) fn parse(arguments: &[String], program: &str) -> Result<(String, Vec<
     Ok((path, extras))
 }
 
-/// Compiles the policy file at `path` and prints its rules.
+/// Compiles the policy file at `path` and prints its rules after verifying the host PKI trust store.
 pub(super) fn run(path: &str) -> Result {
+    crate::host::pki_guard::verify_host_trust_store()?;
     let policy = compile_policy_file(Path::new(path))?;
     let rules = |rules: Vec<String>| Value::List(rules.into_iter().map(Value::Str).collect());
     let value = dumps::dict([("allow", rules(policy.allow)), ("deny", rules(policy.deny))]);

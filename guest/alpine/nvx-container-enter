@@ -11,7 +11,6 @@ shift 6
 tools=$rootfs/.nvx-agent
 
 mount --make-rprivate /
-rm -rf "$tools"
 mkdir -p \
     "$tools" \
     "$rootfs/dev/pts" \
@@ -41,8 +40,7 @@ if [ -L "$rootfs/etc" ] || { [ -e "$rootfs/etc" ] && [ ! -d "$rootfs/etc" ]; }; 
     exit 125
 fi
 mkdir -p "$rootfs/etc"
-rm -f "$rootfs/etc/machine-id"
-: >"$rootfs/etc/machine-id"
+[ -f "$rootfs/etc/machine-id" ] || : >"$rootfs/etc/machine-id"
 mount --bind "$workload_machine_id" "$rootfs/etc/machine-id"
 mount -o remount,bind,ro,nosuid,nodev "$rootfs/etc/machine-id"
 

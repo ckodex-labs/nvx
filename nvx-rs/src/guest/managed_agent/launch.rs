@@ -1,4 +1,5 @@
 use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
 
 use crate::guest::parse::parse_decimal;
 use crate::guest::sys::{self, Errno, FileDescriptor, Mode, OpenFlags, ProcessId, c_string};
@@ -24,6 +25,12 @@ pub(crate) struct SpawnRequest<'a> {
     pub(crate) stderr_pipe: (&'a FileDescriptor, &'a FileDescriptor),
     /// Direct-child launch report pipe, absent in sandbox mode.
     pub(crate) launch_pipe: Option<(&'a FileDescriptor, &'a FileDescriptor)>,
+    /// Optional per-request sandbox barrier FIFO path override.
+    pub(crate) barrier_override: Option<&'a Path>,
+    /// Optional parent-to-child stdin pipe (`(reader, writer)`).
+    pub(crate) stdin_pipe: Option<(&'a FileDescriptor, &'a FileDescriptor)>,
+    /// Optional Linux kernel PTY pair (`(master, slave)`).
+    pub(crate) pty: Option<(&'a FileDescriptor, &'a FileDescriptor)>,
 }
 
 /// Safe, fully allocated fork/exec plan.
@@ -35,12 +42,20 @@ struct Plan {
 /// Builds a launch plan and crosses the safe fork/exec boundary.
 pub(crate) fn spawn(paths: &Paths, request: SpawnRequest<'_>) -> Result<ProcessId, Errno> {
     let mut plan = Plan::new(paths, &request)?;
+    let stdin = if let Some((master, slave)) = request.pty {
+        sys::SpawnStdin::Pty { master, slave }
+    } else if let Some((reader, writer)) = request.stdin_pipe {
+        sys::SpawnStdin::Pipe { reader, writer }
+    } else {
+        sys::SpawnStdin::Null
+    };
     let descriptors = sys::SpawnDescriptors::managed(
         request.config_fd,
         request.stdout_pipe,
         request.stderr_pipe,
         request.launch_pipe,
-    );
+    )
+    .with_stdin(stdin);
     sys::spawn(&mut plan.inner, descriptors)
 }
 
@@ -93,9 +108,10 @@ impl Plan {
             }
         } else {
             program = launcher.clone();
+            let barrier = request.barrier_override.unwrap_or(&paths.barrier);
             for value in [
                 launcher.as_bytes(),
-                paths.barrier.as_os_str().as_bytes(),
+                barrier.as_os_str().as_bytes(),
                 request.config.rootfs.as_bytes(),
                 request.config.hostname.as_bytes(),
                 request.config.uid.as_bytes(),
@@ -149,6 +165,13 @@ fn parse_id(text: &[u8]) -> Result<u32, Errno> {
         .ok_or(Errno::EINVAL)
 }
 
+/// Parses a UID/GID decimal string for PTY slave ownership, falling back to `0` on parse error.
+pub(crate) fn parse_uid_or_default(text: &[u8]) -> u32 {
+    parse_decimal(text)
+        .and_then(|id| u32::try_from(id).ok())
+        .unwrap_or(0)
+}
+
 #[cfg(test)]
 mod tests {
     use std::ffi::CString;
@@ -176,6 +199,8 @@ mod tests {
             cwd: Some(b"/work".to_vec()),
             environment: None,
             inherit_default_env: false,
+            tty: false,
+            streaming: false,
         }
     }
 
@@ -195,6 +220,9 @@ mod tests {
             stdout_pipe: (descriptor, descriptor),
             stderr_pipe: (descriptor, descriptor),
             launch_pipe: Some((descriptor, descriptor)),
+            barrier_override: None,
+            stdin_pipe: None,
+            pty: None,
         }
     }
 

@@ -42,6 +42,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         tar \
         xz-utils \
         zstd \
+    && sed -i -E 's|^mozilla/(emSign_ECC_Root_CA_-_G3\|emSign_Root_TLS_CA_-_G3\|emSign_Root_CS_CA_-_G3\|Comodo_AAA_Services_root)\.crt|!mozilla/\1.crt|' /etc/ca-certificates.conf \
+    && update-ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /repo
 COPY guest/ /repo/guest/

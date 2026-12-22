@@ -1,17 +1,20 @@
 //! Host side of an authenticated control session with a sandbox's guest agent.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::io;
-use std::thread;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use super::platform::{self, Transport};
 use crate::protocol::{
     self, APP_CANCEL, APP_ERROR, APP_EXEC, APP_EXIT, APP_FEATURES, APP_HEADER_LEN, APP_MAPS,
-    APP_PING, APP_READY, APP_STDERR, APP_STDOUT, APP_STOP, APP_STOPPED, CAPABILITY_LEN,
-    ExitCategory, GuestFeatures, HostMap, OUTER_DATA, OUTER_ERROR, OUTER_HEADER_LEN,
-    OUTER_HOST_ATTACH, OUTER_MAX_PAYLOAD, OUTER_READY, OUTER_RESET, OUTER_WAIT, OuterHeader,
-    ProtocolError, UNSUPPORTED_OPERATION, Workload,
+    APP_PING, APP_READY, APP_RESIZE, APP_STDERR, APP_STDIN, APP_STDIN_EOF, APP_STDOUT, APP_STOP,
+    APP_STOPPED, CAPABILITY_LEN, ExecOptions, ExitCategory, GuestFeatures, HostMap, OUTER_DATA,
+    OUTER_ERROR, OUTER_HEADER_LEN, OUTER_HOST_ATTACH, OUTER_MAX_PAYLOAD, OUTER_READY, OUTER_RESET,
+    OUTER_WAIT, OuterHeader, ProtocolError, UNSUPPORTED_OPERATION, Workload,
 };
 
 /// Failure of a control session.
@@ -274,10 +277,82 @@ impl ControlSession {
         workload: &Workload<'_>,
         deadline: Instant,
     ) -> Result<u64, SessionError> {
-        let payload = protocol::encode_exec_payload(workload)?;
+        self.start_exec_with_options(workload, ExecOptions::default(), deadline)
+    }
+
+    /// Starts a workload with explicit PTY/streaming flags and returns its request ID.
+    pub fn start_exec_with_options(
+        &mut self,
+        workload: &Workload<'_>,
+        options: ExecOptions,
+        deadline: Instant,
+    ) -> Result<u64, SessionError> {
+        let payload = protocol::encode_exec_payload_with_options(workload, options)?;
         let request_id = request_id()?;
         self.send_app(APP_EXEC, request_id, &payload, Some(deadline))?;
         Ok(request_id)
+    }
+
+    /// Sends a stdin chunk (max 32 KiB per frame) for workload `request_id`.
+    pub fn send_stdin(
+        &mut self,
+        request_id: u64,
+        data: &[u8],
+        deadline: Instant,
+    ) -> Result<(), SessionError> {
+        const CHUNK: usize = 32 * 1024;
+        for slice in data.chunks(CHUNK) {
+            self.send_app(APP_STDIN, request_id, slice, Some(deadline))?;
+        }
+        Ok(())
+    }
+
+    /// Sends stdin EOF for workload `request_id`.
+    pub fn send_stdin_eof(
+        &mut self,
+        request_id: u64,
+        deadline: Instant,
+    ) -> Result<(), SessionError> {
+        self.send_app(APP_STDIN_EOF, request_id, &[], Some(deadline))
+    }
+
+    /// Sends a PTY window resize event for workload `request_id`.
+    pub fn send_resize(
+        &mut self,
+        request_id: u64,
+        cols: u16,
+        rows: u16,
+        deadline: Instant,
+    ) -> Result<(), SessionError> {
+        let payload = protocol::encode_resize_payload(cols, rows);
+        self.send_app(APP_RESIZE, request_id, &payload, Some(deadline))
+    }
+
+    /// Reads the next event for ANY active workload, returning `(request_id, event)`.
+    pub fn read_any_exec_event(
+        &mut self,
+        deadline: Option<Instant>,
+    ) -> Result<(u64, ExecEvent), SessionError> {
+        let (kind, response_id, status, payload) = self.read_app(deadline)?;
+        let event = match kind {
+            APP_STDOUT => ExecEvent::Stdout(payload),
+            APP_STDERR => ExecEvent::Stderr(payload),
+            APP_EXIT => ExecEvent::Exit {
+                category: ExitCategory::parse(&payload)?,
+                status,
+            },
+            APP_ERROR => {
+                let category: String = String::from_utf8_lossy(&payload).chars().take(64).collect();
+                ExecEvent::Rejected { status, category }
+            }
+            APP_READY => return Ok((response_id, ExecEvent::Stdout(Vec::new()))),
+            _ => {
+                return Err(SessionError::Protocol(
+                    "the guest agent returned an invalid exec response".to_owned(),
+                ));
+            }
+        };
+        Ok((response_id, event))
     }
 
     /// Reads the next event of the workload started with `request_id`.
@@ -463,6 +538,326 @@ fn request_id() -> Result<u64, SessionError> {
         if value != 0 {
             return Ok(value);
         }
+    }
+}
+
+/// Command sent from callers into the single [`MultiplexedSession`] I/O thread.
+enum MuxCommand {
+    /// Start a new multiplexed `APP_EXEC` workload.
+    StartExec {
+        /// Assigned nonzero request identifier.
+        request_id: u64,
+        /// Encoded `EXEC` payload bytes.
+        payload: Vec<u8>,
+        /// Event sender owned by the caller's [`MultiplexedExecHandle`].
+        events: Sender<ExecEvent>,
+        /// Reply confirming the frame was written to the control channel.
+        reply: Sender<Result<(), SessionError>>,
+    },
+    /// Send raw stdin bytes to an active workload.
+    Stdin {
+        /// Target workload request ID.
+        request_id: u64,
+        /// Raw stdin bytes.
+        data: Vec<u8>,
+    },
+    /// Signal stdin EOF to a non-PTY workload.
+    StdinEof {
+        /// Target workload request ID.
+        request_id: u64,
+    },
+    /// Resize a PTY workload's window.
+    Resize {
+        /// Target workload request ID.
+        request_id: u64,
+        /// New column width.
+        cols: u16,
+        /// New row height.
+        rows: u16,
+    },
+    /// Cancel a single active workload.
+    Cancel {
+        /// Target workload request ID.
+        request_id: u64,
+    },
+    /// Request an orderly guest VM stop and terminate the mux loop.
+    Stop {
+        /// Stop deadline.
+        deadline: Instant,
+        /// Reply with stop outcome.
+        reply: Sender<Result<(), SessionError>>,
+    },
+}
+
+/// Persistent multiplexed control session sharing one OpenVMM `hvc2` connection across
+/// multiple concurrent workloads, live stdin/EOF, PTY resize, and cancellation.
+#[derive(Clone)]
+pub struct MultiplexedSession {
+    /// Sender to the dedicated control I/O thread.
+    commands: Sender<MuxCommand>,
+    /// Per-call control write timeout.
+    control_timeout: Duration,
+    /// Shared join handle dropped/joined during orderly stop.
+    worker: Arc<Mutex<Option<JoinHandle<()>>>>,
+}
+
+/// Interactive handle to one workload running inside a [`MultiplexedSession`].
+pub struct MultiplexedExecHandle {
+    /// Request ID correlating this workload on the shared session.
+    pub request_id: u64,
+    /// Parent session sender for stdin/EOF/resize/cancel.
+    session: MultiplexedSession,
+    /// Receiver yielding stdout, stderr, exit, or rejection events for this workload only.
+    events: Mutex<Receiver<ExecEvent>>,
+}
+
+impl MultiplexedExecHandle {
+    /// Writes raw stdin bytes to this workload.
+    pub fn write_stdin(&self, data: &[u8]) -> Result<(), SessionError> {
+        self.session.write_stdin(self.request_id, data)
+    }
+
+    /// Closes stdin for this non-PTY workload.
+    pub fn close_stdin(&self) -> Result<(), SessionError> {
+        self.session.close_stdin(self.request_id)
+    }
+
+    /// Resizes the PTY window for this workload.
+    pub fn resize_pty(&self, cols: u16, rows: u16) -> Result<(), SessionError> {
+        self.session.resize_pty(self.request_id, cols, rows)
+    }
+
+    /// Cancels this workload without affecting sibling workloads.
+    pub fn cancel(&self) -> Result<(), SessionError> {
+        self.session.cancel(self.request_id)
+    }
+
+    /// Waits for the next event belonging to this workload (with optional timeout).
+    pub fn recv_timeout(&self, timeout: Duration) -> Result<Option<ExecEvent>, SessionError> {
+        let rx = self.events.lock().map_err(|_| SessionError::Closed)?;
+        match rx.recv_timeout(timeout) {
+            Ok(ev) => Ok(Some(ev)),
+            Err(mpsc::RecvTimeoutError::Timeout) => Ok(None),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(SessionError::Closed),
+        }
+    }
+
+    /// Blocks until the next event belonging to this workload arrives.
+    pub fn recv(&self) -> Result<ExecEvent, SessionError> {
+        let rx = self.events.lock().map_err(|_| SessionError::Closed)?;
+        rx.recv().map_err(|_| SessionError::Closed)
+    }
+}
+
+impl MultiplexedSession {
+    /// Spawns the dedicated I/O loop owning `session`.
+    pub fn new(mut session: ControlSession, control_timeout: Duration) -> Self {
+        let (tx, rx) = mpsc::channel::<MuxCommand>();
+        let worker = thread::Builder::new()
+            .name("nvx-mux-session".to_owned())
+            .spawn(move || {
+                let mut routes: HashMap<u64, Sender<ExecEvent>> = HashMap::new();
+                loop {
+                    // Drain all pending host commands before polling guest frames.
+                    let mut stop_req: Option<(Instant, Sender<Result<(), SessionError>>)> = None;
+                    while let Ok(cmd) = rx.try_recv() {
+                        match cmd {
+                            MuxCommand::StartExec {
+                                request_id,
+                                payload,
+                                events,
+                                reply,
+                            } => {
+                                routes.insert(request_id, events);
+                                let deadline = Instant::now() + control_timeout;
+                                let res = session.send_app(
+                                    APP_EXEC,
+                                    request_id,
+                                    &payload,
+                                    Some(deadline),
+                                );
+                                if res.is_err() {
+                                    routes.remove(&request_id);
+                                }
+                                let _ = reply.send(res);
+                            }
+                            MuxCommand::Stdin { request_id, data } => {
+                                let deadline = Instant::now() + control_timeout;
+                                let _ = session.send_stdin(request_id, &data, deadline);
+                            }
+                            MuxCommand::StdinEof { request_id } => {
+                                let deadline = Instant::now() + control_timeout;
+                                let _ = session.send_stdin_eof(request_id, deadline);
+                            }
+                            MuxCommand::Resize {
+                                request_id,
+                                cols,
+                                rows,
+                            } => {
+                                let deadline = Instant::now() + control_timeout;
+                                let _ = session.send_resize(request_id, cols, rows, deadline);
+                            }
+                            MuxCommand::Cancel { request_id } => {
+                                let deadline = Instant::now() + control_timeout;
+                                let _ = session.cancel_exec(request_id, deadline);
+                            }
+                            MuxCommand::Stop { deadline, reply } => {
+                                stop_req = Some((deadline, reply));
+                                break;
+                            }
+                        }
+                    }
+
+                    if let Some((deadline, reply)) = stop_req {
+                        let req_id = match request_id() {
+                            Ok(id) => id,
+                            Err(e) => {
+                                let _ = reply.send(Err(e));
+                                break;
+                            }
+                        };
+                        let send_res = session.send_app(APP_STOP, req_id, &[], Some(deadline));
+                        if let Err(e) = send_res {
+                            let _ = reply.send(Err(e));
+                            break;
+                        }
+                        let ack_res = loop {
+                            match session.read_app(Some(deadline)) {
+                                Ok((APP_STOPPED, id, 0, payload))
+                                    if id == req_id && payload.is_empty() =>
+                                {
+                                    break Ok(());
+                                }
+                                Ok((APP_STDOUT | APP_STDERR | APP_EXIT | APP_ERROR, _, _, _)) => {
+                                    continue;
+                                }
+                                Ok(_) => {
+                                    break Err(SessionError::Protocol(
+                                        "guest did not acknowledge stop".to_owned(),
+                                    ));
+                                }
+                                Err(e) => break Err(e),
+                            }
+                        };
+                        routes.clear();
+                        let _ = reply.send(ack_res);
+                        break;
+                    }
+
+                    let slice = Instant::now() + Duration::from_millis(10);
+                    match session.read_any_exec_event(Some(slice)) {
+                        Ok((id, event)) => {
+                            let terminal =
+                                matches!(event, ExecEvent::Exit { .. } | ExecEvent::Rejected { .. });
+                            if let Some(sender) = routes.get(&id) {
+                                let _ = sender.send(event);
+                            }
+                            if terminal {
+                                routes.remove(&id);
+                            }
+                        }
+                        Err(SessionError::TimedOut) => {}
+                        Err(SessionError::Closed | SessionError::Reset) => {
+                            routes.clear();
+                            break;
+                        }
+                        Err(_) => {
+                            routes.clear();
+                            break;
+                        }
+                    }
+                }
+            })
+            .expect("spawn nvx-mux-session thread");
+        Self {
+            commands: tx,
+            control_timeout,
+            worker: Arc::new(Mutex::new(Some(worker))),
+        }
+    }
+
+    /// Starts a new workload on this shared session and returns its independent handle.
+    pub fn start_exec(
+        &self,
+        workload: &Workload<'_>,
+        options: ExecOptions,
+    ) -> Result<MultiplexedExecHandle, SessionError> {
+        let payload = protocol::encode_exec_payload_with_options(workload, options)?;
+        let req_id = request_id()?;
+        let (ev_tx, ev_rx) = mpsc::channel();
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.commands
+            .send(MuxCommand::StartExec {
+                request_id: req_id,
+                payload,
+                events: ev_tx,
+                reply: reply_tx,
+            })
+            .map_err(|_| SessionError::Closed)?;
+        reply_rx
+            .recv_timeout(self.control_timeout)
+            .map_err(|_| SessionError::Closed)??;
+        Ok(MultiplexedExecHandle {
+            request_id: req_id,
+            session: self.clone(),
+            events: Mutex::new(ev_rx),
+        })
+    }
+
+    /// Writes stdin bytes to workload `request_id`.
+    pub fn write_stdin(&self, request_id: u64, data: &[u8]) -> Result<(), SessionError> {
+        self.commands
+            .send(MuxCommand::Stdin {
+                request_id,
+                data: data.to_vec(),
+            })
+            .map_err(|_| SessionError::Closed)
+    }
+
+    /// Sends stdin EOF to workload `request_id`.
+    pub fn close_stdin(&self, request_id: u64) -> Result<(), SessionError> {
+        self.commands
+            .send(MuxCommand::StdinEof { request_id })
+            .map_err(|_| SessionError::Closed)
+    }
+
+    /// Resizes PTY dimensions for workload `request_id`.
+    pub fn resize_pty(&self, request_id: u64, cols: u16, rows: u16) -> Result<(), SessionError> {
+        self.commands
+            .send(MuxCommand::Resize {
+                request_id,
+                cols,
+                rows,
+            })
+            .map_err(|_| SessionError::Closed)
+    }
+
+    /// Cancels workload `request_id`.
+    pub fn cancel(&self, request_id: u64) -> Result<(), SessionError> {
+        self.commands
+            .send(MuxCommand::Cancel { request_id })
+            .map_err(|_| SessionError::Closed)
+    }
+
+    /// Sends `APP_STOP`, awaits `APP_STOPPED`, and joins the mux I/O thread.
+    pub fn stop(&self, timeout: Duration) -> Result<(), SessionError> {
+        let deadline = Instant::now() + timeout;
+        let (reply_tx, reply_rx) = mpsc::channel();
+        let send_res = self.commands.send(MuxCommand::Stop {
+            deadline,
+            reply: reply_tx,
+        });
+        let res = if send_res.is_ok() {
+            reply_rx
+                .recv_timeout(timeout)
+                .map_err(|_| SessionError::TimedOut)?
+        } else {
+            Err(SessionError::Closed)
+        };
+        if let Some(handle) = self.worker.lock().expect("mux worker lock").take() {
+            let _ = handle.join();
+        }
+        res
     }
 }
 

@@ -137,6 +137,12 @@ pub struct LaunchSpec {
     /// Windows only: start OpenVMM outside the caller's job object so the VM survives the
     /// caller. The job must permit breakaway.
     pub breakaway_from_job: bool,
+    /// Optional OpenVMM `--cpu-profile` override (e.g. `"host"` for development CPUs where
+    /// OpenVMM's pinned `auto` profile exceeds host physical address width).
+    pub cpu_profile: Option<String>,
+    /// Optional layered sandbox launch (`nvx_sandbox=1` with read-only EROFS distro layer,
+    /// private ext4 scratch disk, and live virtio-fs shares).
+    pub sandbox: Option<super::sandbox::SandboxLaunch>,
 }
 
 impl LaunchSpec {
@@ -157,6 +163,8 @@ impl LaunchSpec {
             network: None,
             filesystem: None,
             breakaway_from_job: false,
+            cpu_profile: None,
+            sandbox: None,
         }
     }
 
@@ -175,10 +183,15 @@ impl LaunchSpec {
         if self.identity.uid == 0 || self.identity.gid == 0 {
             return unsupported("workloads must run as a non-root UID and GID".to_owned());
         }
-        if !is_valid_hostname(&self.hostname) {
+        if let Some(profile) = &self.cpu_profile
+            && (profile.is_empty()
+                || profile.len() > 64
+                || !profile
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')))
+        {
             return unsupported(format!(
-                "hostname {:?} must be a lowercase RFC 1123 label of up to 63 characters",
-                self.hostname
+                "cpu_profile {profile:?} must be 1..=64 ASCII [a-zA-Z0-9._-] characters"
             ));
         }
         if !is_valid_guest_network(&self.guest_network) {
@@ -188,8 +201,20 @@ impl LaunchSpec {
                 self.guest_network
             ));
         }
-        if let Some(problem) = kernel_parameters_problem(&self.kernel_parameters, &self.hostname) {
-            return unsupported(format!("kernel_parameters {problem}"));
+        if let Some(sb) = &self.sandbox {
+            sb.validated()?;
+        } else {
+            if !is_valid_hostname(&self.hostname) {
+                return unsupported(format!(
+                    "hostname {:?} must be a lowercase RFC 1123 label of up to 63 characters",
+                    self.hostname
+                ));
+            }
+            if let Some(problem) =
+                kernel_parameters_problem(&self.kernel_parameters, &self.hostname)
+            {
+                return unsupported(format!("kernel_parameters {problem}"));
+            }
         }
         Ok(())
     }
@@ -233,9 +258,21 @@ impl LaunchSpec {
     /// posture cannot be expressed.
     pub fn openvmm_arguments(&self, endpoint: &str, report: &Path) -> Result<Vec<OsString>> {
         self.check()?;
-        let mut arguments: Vec<OsString> = vec!["--machine".into(), "microvm".into()];
-        arguments.push("--microvm-workload-identity".into());
-        arguments.push(format!("{}:{}", self.identity.uid, self.identity.gid).into());
+        let (mut arguments, cmdline): (Vec<OsString>, String) = match &self.sandbox {
+            Some(sb) => (
+                sb.openvmm_arguments()?
+                    .into_iter()
+                    .map(OsString::from)
+                    .collect(),
+                sb.kernel_command_line(&self.kernel_parameters)?,
+            ),
+            None => {
+                let mut args: Vec<OsString> = vec!["--machine".into(), "microvm".into()];
+                args.push("--microvm-workload-identity".into());
+                args.push(format!("{}:{}", self.identity.uid, self.identity.gid).into());
+                (args, self.checked_kernel_command_line()?)
+            }
+        };
         for argument in [
             "--microvm-lifecycle",
             "managed",
@@ -252,7 +289,7 @@ impl LaunchSpec {
         arguments.push("--initrd".into());
         arguments.push(self.initrd.clone().into());
         arguments.push("--cmdline".into());
-        arguments.push(self.checked_kernel_command_line()?.into());
+        arguments.push(cmdline.into());
         arguments.push("--virtio-console".into());
         arguments.push("none".into());
         arguments.push("--microvm-control-console".into());
@@ -265,7 +302,13 @@ impl LaunchSpec {
                 .into_iter()
                 .map(OsString::from),
         );
-        if let Some(plan) = &self.filesystem {
+        if let Some(profile) = &self.cpu_profile {
+            arguments.push("--cpu-profile".into());
+            arguments.push(profile.into());
+        }
+        if self.sandbox.is_none()
+            && let Some(plan) = &self.filesystem
+        {
             arguments.extend(plan.openvmm_arguments().into_iter().map(OsString::from));
         }
         Ok(arguments)

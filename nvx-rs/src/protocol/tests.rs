@@ -236,6 +236,8 @@ fn golden_exec_payloads_round_trip() {
                 cwd: None,
                 environment: None,
                 inherit_default_env: true,
+                tty: false,
+                streaming: false,
             },
         ),
         (
@@ -250,6 +252,8 @@ fn golden_exec_payloads_round_trip() {
                 cwd: None,
                 environment: None,
                 inherit_default_env: true,
+                tty: false,
+                streaming: false,
             },
         ),
         (
@@ -269,6 +273,8 @@ fn golden_exec_payloads_round_trip() {
                 cwd: Some("/tmp".to_owned()),
                 environment: None,
                 inherit_default_env: true,
+                tty: false,
+                streaming: false,
             },
         ),
         (
@@ -291,6 +297,8 @@ fn golden_exec_payloads_round_trip() {
                 cwd: Some("/tmp".to_owned()),
                 environment: Some(environment.clone()),
                 inherit_default_env: true,
+                tty: false,
+                streaming: false,
             },
         ),
         (
@@ -311,6 +319,8 @@ fn golden_exec_payloads_round_trip() {
                 cwd: None,
                 environment: Some(environment.clone()),
                 inherit_default_env: false,
+                tty: false,
+                streaming: false,
             },
         ),
         (
@@ -329,6 +339,8 @@ fn golden_exec_payloads_round_trip() {
                 cwd: None,
                 environment: Some(Vec::new()),
                 inherit_default_env: false,
+                tty: false,
+                streaming: false,
             },
         ),
     ];
@@ -565,7 +577,7 @@ fn exec_requests_are_refused_where_the_guest_agent_refuses_them() {
         // An unknown flag, and the inherit flag without an environment.
         {
             let mut payload = extended(&["/usr/bin/env"], None, &[]);
-            payload[8] = 0x08;
+            payload[8] = 0x20;
             payload
         },
         {
@@ -1058,7 +1070,7 @@ fn host_mapping_count_matches_the_guest_command_line_parser() {
 #[test]
 fn agent_feature_sets_match_the_c_modes() {
     assert_eq!(GuestFeatures::DIRECT_AGENT.bits(), 0x7d);
-    assert_eq!(GuestFeatures::SANDBOX_AGENT.bits(), 0x15);
+    assert_eq!(GuestFeatures::SANDBOX_AGENT.bits(), 0x95);
     assert_eq!(
         GuestFeatures::DIRECT_AGENT.bits() & (1 << 1),
         0,
@@ -1236,7 +1248,7 @@ fn guest_exec_decoder_refuses_what_the_c_agent_refused() {
         ("truncated extended header", truncated_header),
         (
             "unknown flag",
-            with_cwd(EXEC_CWD_PRESENT | 0x08, 0, b"/work"),
+            with_cwd(EXEC_CWD_PRESENT | 0x20, 0, b"/work"),
         ),
         // Only the agent tells its launch helper that it entered the directory.
         (

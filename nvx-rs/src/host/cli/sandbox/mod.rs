@@ -473,6 +473,12 @@ struct EgressRules {
 /// `--network-egress-policy-file` compiles to, which neither rule option nor a missing
 /// `--network-egress` may accompany.
 fn resolve_network_egress_rules(options: &Options) -> Result<EgressRules> {
+    if options.network_egress == Some("allow")
+        || !options.network_egress_allow.is_empty()
+        || options.network_egress_policy_file.is_some()
+    {
+        crate::host::pki_guard::verify_host_trust_store()?;
+    }
     let Some(policy) = &options.network_egress_policy_file else {
         return Ok(EgressRules {
             allow: options.network_egress_allow.clone(),

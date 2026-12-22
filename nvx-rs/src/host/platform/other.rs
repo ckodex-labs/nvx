@@ -41,7 +41,16 @@ pub(crate) fn kill_process(_pid: u32, _start_time: u64) -> io::Result<()> {
     Ok(())
 }
 
+/// Returns the device and inode of a file or directory on Unix hosts.
+#[cfg(unix)]
+pub fn file_identity(path: &Path) -> io::Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = fs::metadata(path)?;
+    Ok((metadata.dev(), metadata.ino()))
+}
+
 /// Fails: this host cannot export host paths.
+#[cfg(not(unix))]
 pub fn file_identity(_path: &Path) -> io::Result<(u64, u64)> {
     Err(unsupported())
 }

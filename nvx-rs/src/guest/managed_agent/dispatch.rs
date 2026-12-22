@@ -1,8 +1,8 @@
-use crate::guest::sys::Errno;
+use crate::guest::sys::{self, Errno};
 use crate::protocol::{
-    self, APP_CANCEL, APP_EXEC, APP_FEATURES, APP_MAPS, APP_PING, APP_READY, APP_STOP, APP_STOPPED,
-    GuestFeatures, INVALID_REQUEST, MAPPINGS_INCOMPLETE, OUTER_DATA, OUTER_RESET,
-    UNSUPPORTED_OPERATION,
+    self, APP_CANCEL, APP_EXEC, APP_FEATURES, APP_MAPS, APP_PING, APP_READY, APP_RESIZE,
+    APP_STDIN, APP_STDIN_EOF, APP_STOP, APP_STOPPED, BUSY, GuestFeatures, INVALID_REQUEST,
+    MAPPINGS_INCOMPLETE, OUTER_DATA, OUTER_RESET, UNSUPPORTED_OPERATION,
 };
 
 use super::diagnostics;
@@ -10,6 +10,9 @@ use super::mappings::{HostMappings, MappingError};
 use super::seam::System;
 use super::session::{Record, Session};
 use super::{AgentConfig, exec, tty};
+
+/// Readiness-poll interval while workloads are active, in milliseconds.
+const MUX_POLL_INTERVAL_MS: u16 = 25;
 
 /// Terminal outcome of the long-lived dispatch loop.
 #[derive(Debug)]
@@ -26,30 +29,117 @@ pub(crate) fn run(
     mappings: &mut HostMappings,
 ) -> Result<Outcome, Errno> {
     session.send_attach()?;
+    let mut active: Vec<exec::ActiveWorkload> = Vec::new();
     loop {
-        let record = session.read_record().inspect_err(|error| {
-            diagnostics::error(system, "outer-read", *error as i32);
-        })?;
-        match record.header.record_type {
-            OUTER_RESET => session.acknowledge_reset(&record).inspect_err(|error| {
-                diagnostics::error(system, "reset-ack", *error as i32);
-            })?,
-            // As in the C agent, a DATA record that fails also reports the `data` stage, after any
-            // more specific stage. Its status is the error that ends the session, which
-            // `control-session` reports too: `EPROTO` where C's `errno` was incidental, as after
-            // a validation failure.
-            OUTER_DATA => match handle_data(system, session, config, mappings, &record) {
+        if active.is_empty() {
+            let record = session.read_record().inspect_err(|error| {
+                diagnostics::error(system, "outer-read", *error as i32);
+            })?;
+            match handle_record(system, session, config, mappings, &mut active, &record) {
                 Ok(Some(outcome)) => return Ok(outcome),
                 Ok(None) => {}
+                Err(error) => return Err(error),
+            }
+            continue;
+        }
+
+        // Sandbox multiplexed loop: poll control tty + all active workload fds simultaneously.
+        let ready = {
+            let mut fds = Vec::with_capacity(1 + active.len() * 2);
+            fds.push(session.descriptor());
+            for wl in &active {
+                let _ = wl.poll_targets(&mut fds);
+            }
+            match sys::poll_fds(&fds, MUX_POLL_INTERVAL_MS) {
+                Ok(ready) => ready,
+                Err(Errno::EINTR) => vec![false; fds.len()],
                 Err(error) => {
-                    diagnostics::error(system, "data", error as i32);
+                    for wl in &mut active {
+                        wl.terminate_and_reap(system);
+                    }
                     return Err(error);
                 }
-            },
-            record_type => {
-                diagnostics::error(system, "outer-type", i32::from(record_type));
-                return Err(Errno::EPROTO);
             }
+        };
+
+        if ready.first().copied().unwrap_or(false) {
+            let record = session.read_record().inspect_err(|error| {
+                diagnostics::error(system, "outer-read", *error as i32);
+                for wl in &mut active {
+                    wl.terminate_and_reap(system);
+                }
+            })?;
+            match handle_record(system, session, config, mappings, &mut active, &record) {
+                Ok(Some(outcome)) => {
+                    for wl in &mut active {
+                        wl.terminate_and_reap(system);
+                    }
+                    return Ok(outcome);
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    for wl in &mut active {
+                        wl.terminate_and_reap(system);
+                    }
+                    return Err(error);
+                }
+            }
+        }
+
+        exec::reap_active(&mut active);
+
+        let mut offset = 1usize;
+        let mut idx = 0usize;
+        while idx < active.len() {
+            let mut tmp = Vec::with_capacity(2);
+            let raw_indices = active[idx].poll_targets(&mut tmp);
+            let count = tmp.len();
+            let shifted = (
+                raw_indices.0.map(|i| offset + i),
+                raw_indices.1.map(|i| offset + i),
+                raw_indices.2.map(|i| offset + i),
+            );
+            offset += count;
+            let done = active[idx].service(system, session, &ready, shifted)?;
+            if done {
+                active.remove(idx);
+            } else {
+                idx += 1;
+            }
+        }
+    }
+}
+
+/// Dispatches one outer control record with the current active sandbox workload table.
+fn handle_record(
+    system: &mut impl System,
+    session: &mut Session,
+    config: &AgentConfig,
+    mappings: &mut HostMappings,
+    active: &mut Vec<exec::ActiveWorkload>,
+    record: &Record,
+) -> Result<Option<Outcome>, Errno> {
+    match record.header.record_type {
+        OUTER_RESET => {
+            for wl in active.iter_mut() {
+                wl.terminate_and_reap(system);
+            }
+            active.clear();
+            session.acknowledge_reset(record).inspect_err(|error| {
+                diagnostics::error(system, "reset-ack", *error as i32);
+            })?;
+            Ok(None)
+        }
+        OUTER_DATA => match handle_data(system, session, config, mappings, active, record) {
+            Ok(outcome) => Ok(outcome),
+            Err(error) => {
+                diagnostics::error(system, "data", error as i32);
+                Err(error)
+            }
+        },
+        record_type => {
+            diagnostics::error(system, "outer-type", i32::from(record_type));
+            Err(Errno::EPROTO)
         }
     }
 }
@@ -61,6 +151,7 @@ fn handle_data(
     session: &mut Session,
     config: &AgentConfig,
     mappings: &mut HostMappings,
+    active: &mut Vec<exec::ActiveWorkload>,
     record: &Record,
 ) -> Result<Option<Outcome>, Errno> {
     let request = match session.validate_data(record) {
@@ -103,10 +194,58 @@ fn handle_data(
                     return Ok(None);
                 }
             };
-            exec::run(system, session, config, request.request_id, &execution)?;
+            if config.direct {
+                exec::run(system, session, config, request.request_id, &execution)?;
+            } else if active.len() >= exec::MAX_CONCURRENT_WORKLOADS {
+                session.send_error(request.request_id, Errno::EBUSY as i32, BUSY)?;
+            } else if let Some(wl) = exec::ActiveWorkload::spawn_sandbox(
+                system,
+                session,
+                config,
+                request.request_id,
+                &execution,
+            )? {
+                active.push(wl);
+            }
         }
+        APP_STDIN => {
+            if let Some(wl) = active
+                .iter_mut()
+                .find(|wl| wl.request_id == request.request_id)
+            {
+                wl.write_stdin(request.payload);
+            }
+        }
+        APP_STDIN_EOF => {
+            if request.payload.is_empty()
+                && let Some(wl) = active
+                    .iter_mut()
+                    .find(|wl| wl.request_id == request.request_id)
+            {
+                wl.close_stdin();
+            }
+        }
+        APP_RESIZE => match protocol::decode_resize_payload(request.payload) {
+            Ok((cols, rows)) => {
+                if let Some(wl) = active
+                    .iter()
+                    .find(|wl| wl.request_id == request.request_id)
+                {
+                    wl.resize(cols, rows);
+                }
+            }
+            Err(_) => {
+                session.send_error(request.request_id, Errno::EINVAL as i32, INVALID_REQUEST)?;
+            }
+        },
         APP_CANCEL => {
-            // The targeted workload has already reported its outcome.
+            if request.payload.is_empty()
+                && let Some(wl) = active
+                    .iter_mut()
+                    .find(|wl| wl.request_id == request.request_id)
+            {
+                wl.cancel(system);
+            }
         }
         APP_FEATURES => {
             if request.payload.is_empty() {

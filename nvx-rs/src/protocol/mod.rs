@@ -32,16 +32,19 @@ mod tests;
 
 pub use app::{
     APP_CANCEL, APP_ERROR, APP_EXEC, APP_EXIT, APP_FEATURES, APP_HEADER_LEN, APP_MAGIC, APP_MAPS,
-    APP_PING, APP_READY, APP_STDERR, APP_STDOUT, APP_STOP, APP_STOPPED, APP_VERSION, AppFrame,
-    BUSY, CWD_FAILED, ExitCategory, INVALID_REQUEST, LAUNCH_FAILED, MAPPING_FAILED,
-    MAPPINGS_INCOMPLETE, UNSUPPORTED_OPERATION, decode_app, encode_app,
+    APP_PING, APP_READY, APP_RESIZE, APP_STDERR, APP_STDIN, APP_STDIN_EOF, APP_STDOUT, APP_STOP,
+    APP_STOPPED, APP_VERSION, AppFrame, BUSY, CWD_FAILED, ExitCategory, INVALID_REQUEST,
+    LAUNCH_FAILED, MAPPING_FAILED, MAPPINGS_INCOMPLETE, UNSUPPORTED_OPERATION, decode_app,
+    encode_app,
 };
 pub use boot::{MAPS_TOKEN, WORKLOAD_ACCOUNT_TOKEN, parse_host_mapping_count};
 pub use exec::{
     EXEC_CWD_PRESENT, EXEC_ENVIRONMENT_PRESENT, EXEC_EXTENDED, EXEC_INHERIT_DEFAULT_ENV,
-    ExecPayload, GuestExecPayload, MAX_ARGUMENT_BYTES, MAX_ARGUMENTS, MAX_CWD_BYTES,
-    MAX_ENVIRONMENT, MAX_GUEST_CWD_BYTES, MAX_OUTPUT_BYTES, MAX_TIMEOUT_MS, Workload,
-    WorkloadEnvironment, decode_exec_payload, decode_guest_exec_payload, encode_exec_payload,
+    EXEC_STREAMING, EXEC_TTY, ExecOptions, ExecPayload, GuestExecPayload, MAX_ARGUMENT_BYTES,
+    MAX_ARGUMENTS, MAX_CWD_BYTES, MAX_ENVIRONMENT, MAX_GUEST_CWD_BYTES, MAX_OUTPUT_BYTES,
+    MAX_TIMEOUT_MS, Workload, WorkloadEnvironment, decode_exec_payload, decode_guest_exec_payload,
+    decode_resize_payload, encode_exec_payload, encode_exec_payload_with_options,
+    encode_resize_payload,
 };
 pub use features::GuestFeatures;
 pub use maps::{

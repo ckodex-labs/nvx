@@ -81,7 +81,7 @@ pub(crate) use ioctl::{console_pending, reseed_random};
 pub(crate) use mapping::MemoryMapping;
 #[cfg(target_arch = "x86_64")]
 pub(crate) use msr::{MsrAccess, MsrFile};
-pub(crate) use poll::{Pollable, poll, readable_or_hung_up};
+pub(crate) use poll::{Pollable, poll, poll_fds, readable_or_hung_up};
 pub(crate) use port::{PORT_DEVICE, Port};
 #[cfg(target_arch = "x86_64")]
 pub(crate) use port::{PortAccess, power_off};
@@ -109,8 +109,12 @@ pub(crate) use sock_diag::{
 #[cfg(test)]
 pub(crate) use sock_diag::{encode_inet_diag_done, encode_inet_diag_socket};
 pub(crate) use socket::{UdpSocket, connect_datagram};
-pub(crate) use spawn::{CHILD_STAGE_CWD, PhysicalPwd, SpawnDescriptors, SpawnPlan, spawn};
-pub(crate) use terminal::{configure_raw, drain};
+pub(crate) use spawn::{
+    CHILD_STAGE_CWD, PhysicalPwd, SpawnDescriptors, SpawnPlan, SpawnStdin, spawn,
+};
+#[cfg(test)]
+pub(crate) use terminal::get_window_size;
+pub(crate) use terminal::{configure_raw, drain, open_pty, set_window_size};
 pub(crate) use timer::Timer;
 
 /// Returns the process arguments, program name first, as the C strings that `main` received.
