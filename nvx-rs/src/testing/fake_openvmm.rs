@@ -1227,7 +1227,9 @@ impl<S: Read + Write + Pending> Session<'_, S> {
                     } else {
                         APP_STDERR
                     };
-                    if !streaming && !self.forward(kind, request_id, &mut output, line.as_bytes())? {
+                    if !streaming
+                        && !self.forward(kind, request_id, &mut output, line.as_bytes())?
+                    {
                         return self.exit(request_id, 125, ExitCategory::OutputLimit);
                     } else if streaming {
                         self.send(kind, request_id, 0, line.as_bytes())?;

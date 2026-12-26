@@ -775,7 +775,10 @@ impl ActiveWorkload {
     }
 
     /// Appends open readable descriptors to `out` for the shared `poll_fds` call.
-    pub(crate) fn poll_targets<'a>(&'a self, out: &mut Vec<&'a FileDescriptor>) -> (Option<usize>, Option<usize>, Option<usize>) {
+    pub(crate) fn poll_targets<'a>(
+        &'a self,
+        out: &mut Vec<&'a FileDescriptor>,
+    ) -> (Option<usize>, Option<usize>, Option<usize>) {
         let pty_idx = self.pty_master.as_ref().map(|fd| {
             let idx = out.len();
             out.push(fd);

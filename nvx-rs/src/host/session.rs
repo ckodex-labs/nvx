@@ -747,8 +747,10 @@ impl MultiplexedSession {
                     let slice = Instant::now() + Duration::from_millis(10);
                     match session.read_any_exec_event(Some(slice)) {
                         Ok((id, event)) => {
-                            let terminal =
-                                matches!(event, ExecEvent::Exit { .. } | ExecEvent::Rejected { .. });
+                            let terminal = matches!(
+                                event,
+                                ExecEvent::Exit { .. } | ExecEvent::Rejected { .. }
+                            );
                             if let Some(sender) = routes.get(&id) {
                                 let _ = sender.send(event);
                             }

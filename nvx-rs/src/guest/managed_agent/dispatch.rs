@@ -1,7 +1,7 @@
 use crate::guest::sys::{self, Errno};
 use crate::protocol::{
-    self, APP_CANCEL, APP_EXEC, APP_FEATURES, APP_MAPS, APP_PING, APP_READY, APP_RESIZE,
-    APP_STDIN, APP_STDIN_EOF, APP_STOP, APP_STOPPED, BUSY, GuestFeatures, INVALID_REQUEST,
+    self, APP_CANCEL, APP_EXEC, APP_FEATURES, APP_MAPS, APP_PING, APP_READY, APP_RESIZE, APP_STDIN,
+    APP_STDIN_EOF, APP_STOP, APP_STOPPED, BUSY, GuestFeatures, INVALID_REQUEST,
     MAPPINGS_INCOMPLETE, OUTER_DATA, OUTER_RESET, UNSUPPORTED_OPERATION,
 };
 
@@ -227,10 +227,7 @@ fn handle_data(
         }
         APP_RESIZE => match protocol::decode_resize_payload(request.payload) {
             Ok((cols, rows)) => {
-                if let Some(wl) = active
-                    .iter()
-                    .find(|wl| wl.request_id == request.request_id)
-                {
+                if let Some(wl) = active.iter().find(|wl| wl.request_id == request.request_id) {
                     wl.resize(cols, rows);
                 }
             }
